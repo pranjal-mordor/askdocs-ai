@@ -1,0 +1,30 @@
+# Core / OS
+.DS_Store
+Thumbs.db
+*.local
+
+# IDEs
+.idea/
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Node / Frontend
+node_modules/
+dist/
+build/
+.env
+.env.production
+.env.development
+.env.local
+
+# Java / Backend
+target/
+*.class
+*.jar
+*.war
+*.ear
+.mvn/
