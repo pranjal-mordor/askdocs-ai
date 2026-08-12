@@ -1,0 +1,2 @@
+This is a plain text fixture used by AskDocs AI extraction tests.
+It contains a recognizable marker string: TXT_FIXTURE_MARKER.

@@ -88,6 +88,8 @@ The backend application follows a clean, layered, and modular design adhering to
 - **Business Logic in Services**: Centralized services manage core business processes, document workflows, and RAG pipelines.
 - **Repository Layer for Persistence**: Encapsulates data access and persistence logic using the Spring Repository pattern.
 - **AI Component Isolation**: Interaction with OpenAI or embedding services is hidden behind clean interfaces to ensure high testability and flexibility.
+- **Document Storage Isolation**: Uploaded document bytes are accessed only through a `DocumentStorage` interface; business logic never depends on filesystem APIs directly. The initial local-development implementation is `LocalFileSystemDocumentStorage`. The storage implementation must be replaceable later (e.g. object storage) without changing document-processing business logic.
+- **Chunking Isolation**: `ChunkingService` operates on the extracted representation (`ExtractedDocument`) rather than the original file type or raw bytes. Its conceptual API is `ChunkingService.chunk(UUID documentId, ExtractedDocument extractedDocument)`. It is responsible only for splitting extracted content, assigning `page_number`, assigning `chunk_index`, and calculating an estimated `token_count`. It must not persist chunks, generate embeddings, call OpenAI, perform retrieval, modify `Document` status, or access filesystem storage.
 - **Design Principles**:
   - **Single Responsibility Principle (SRP)**: Each class is dedicated to a single, focused concern.
   - **Constructor Injection**: All dependencies are injected via constructors to ensure immutability and ease unit testing.
@@ -106,6 +108,7 @@ com.askdocs
 │   ├── repository
 │   ├── entity
 │   ├── dto
+│   ├── storage
 │   ├── extraction
 │   └── chunking
 ├── ai
@@ -152,11 +155,69 @@ The AI capability is structured as a clear two-phase pipeline:
 ### Document Ingestion Flow
 ```
 Document Upload 
+  → Storage (DocumentStorage) 
+  → Document Type Detection 
   → Text Extraction 
+  → Metadata Update (status: READY or FAILED) 
   → Chunking 
   → Embedding Generation (OpenAI Embeddings API) 
   → pgvector Storage (PostgreSQL)
 ```
+
+Version 1 document ingestion is synchronous. The `POST /api/documents` request performs storage, type detection, text extraction, and metadata update within the same request/response cycle; the response is returned only after this processing completes, with `status` reflecting `READY` or `FAILED`. Version 1 does not introduce queues, background workers, polling, Kafka, or workflow engines for document processing.
+
+Raw extracted text is transient application data: it is held in memory during processing and passed forward to the chunking pipeline. It is not persisted on the `Document` entity. Document chunks will eventually persist chunk-level text.
+
+### Document Chunking (V1 Design)
+
+Chunking is deterministic, character-based splitting performed entirely in Java. It never calls an LLM.
+
+**Size and overlap** (V1 configuration constants, not LLM-generated values):
+- Target chunk size: 1000 characters.
+- Maximum chunk size: 1200 characters.
+- Overlap: 100 characters between consecutive chunks.
+
+**Boundary preference**, in order: paragraph boundaries, then sentence boundaries, then a hard character cut as a final fallback. The algorithm remains deterministic throughout.
+
+**PDF page boundaries are hard chunk boundaries.** A chunk never spans multiple PDF pages. Each PDF chunk receives exactly one 1-based `page_number` corresponding to its source page, preserving unambiguous future citations.
+
+**Non-PDF formats** (TXT, Markdown, DOCX) always have `page_number = null`. Page numbers are never manufactured for non-paginated formats.
+
+**`chunk_index`** is 0-based, monotonically increasing, and global across the entire document — it is not reset per page or per section.
+
+**Small trailing fragments**: a very small trailing fragment is merged with the preceding chunk when doing so does not exceed the 1200-character maximum. Chunks are never merged across a PDF page boundary. Empty chunks are never created.
+
+**Empty content**: documents or pages containing only whitespace produce zero chunks.
+
+**Markdown**: headings matching `#` through `######` act as preferred section boundaries when the extracted Markdown syntax is preserved. Large Markdown sections remain subject to the normal 1000/1200 character limits. V1 does not introduce a Markdown parser dependency, and heading text is not persisted as chunk metadata, since the `DocumentChunk` schema has no heading field.
+
+**`token_count`** is an estimated value calculated deterministically in Java as `ceil(text.length / 4.0)`. This is an approximation, not an exact model tokenizer count.
+
+**Conceptual API**:
+```
+ChunkingService.chunk(UUID documentId, ExtractedDocument extractedDocument) -> List<DocumentChunk>
+```
+`ChunkingService` operates on `ExtractedDocument` rather than the original file type. `ExtractedDocument` already represents flat extracted text (TXT/Markdown/DOCX) or page-aware extracted text (PDF), so `ChunkingService` does not depend on `SupportedDocumentType` unless a concrete requirement emerges that `ExtractedDocument` cannot satisfy.
+
+**Integration status**: the chunking slice implements and tests `ChunkingService` independently. It is not yet wired into the `POST /api/documents` ingestion flow. Chunk persistence and ingestion-flow integration occur when the persistence portion of the chunk pipeline is implemented.
+
+**Required tests**:
+- Target-size splitting.
+- Maximum-size enforcement.
+- Overlap correctness.
+- Paragraph boundary preference.
+- Sentence boundary preference.
+- Hard-cut fallback.
+- Small input produces one chunk.
+- Empty input produces zero chunks.
+- PDF chunks never cross pages.
+- Correct 1-based PDF `page_number`.
+- Global 0-based `chunk_index`.
+- TXT/DOCX/Markdown `page_number` is null.
+- Markdown heading boundaries.
+- Small trailing fragment merging.
+- Estimated `token_count` calculation.
+- Real extraction → chunking tests using the existing PDF/DOCX/TXT/Markdown fixtures.
 
 ### Question Answering Flow
 ```
@@ -189,6 +250,7 @@ Fields:
 - id (UUID, Primary Key)
 - filename
 - original_filename
+- storage_key
 - content_type
 - file_size
 - page_count
@@ -203,18 +265,34 @@ Status values:
 - READY
 - FAILED
 
+Field Semantics:
+
+- `original_filename`: the filename supplied by the user at upload time.
+- `storage_key`: the internal reference used by `DocumentStorage` to locate the persisted file bytes; it is not user-facing.
+- `filename` is retained unchanged for now and must not be repurposed as the storage key.
+- `page_count`: populated from PDF processing, where page boundaries are meaningful. TXT and Markdown are non-paginated formats and have `page_count = null`. DOCX `page_count` remains `null` for Version 1, since accurate pagination requires layout/rendering behavior that is outside the current scope.
+
 ### Document Chunks
+
+`DocumentChunk` is a persistence entity, not merely a transient record.
 
 Fields:
 
 - id (UUID, Primary Key)
 - document_id (Foreign Key)
-- page_number
-- chunk_index
+- page_number (nullable Integer)
+- chunk_index (Integer)
 - text
-- token_count
-- embedding
+- token_count (Integer)
+- embedding (nullable vector field, to be implemented in the later embeddings/pgvector slice)
 - created_at
+
+Field Semantics:
+
+- `page_number`: for PDF, the 1-based page number of the chunk's source page; a chunk never spans multiple PDF pages. For TXT, Markdown, and DOCX, always `null` — page numbers are never manufactured for non-paginated formats.
+- `chunk_index`: 0-based, monotonically increasing, and global across the entire document; not reset per page or per section.
+- `token_count`: an estimated token count calculated deterministically in Java as `ceil(text.length / 4.0)`; an approximation, not an exact model tokenizer count.
+- `embedding`: nullable for V1. The chunking slice may create `DocumentChunk` rows without embeddings; embedding generation and pgvector persistence are later slices.
 
 Relationship:
 
@@ -238,12 +316,32 @@ Version 1 exposes the following REST endpoints.
 
 #### GET /api/documents
 - Returns uploaded documents.
+- Returns `200 OK` with a JSON array (an empty array if no documents exist).
+
+##### Response Body
+```json
+[
+  {
+    "id": "uuid",
+    "originalFilename": "report.pdf",
+    "contentType": "application/pdf",
+    "fileSize": 2048,
+    "pageCount": 4,
+    "status": "READY",
+    "uploadedAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-01T00:00:00Z"
+  }
+]
+```
 
 #### GET /api/documents/{id}
 - Returns document metadata.
+- Returns `200 OK` with a single document object (same shape as one element of the `GET /api/documents` array above), or `404 Not Found` if the document does not exist.
 
 #### DELETE /api/documents/{id}
-- Deletes a document together with all associated chunks and embeddings.
+- Deletes a document together with all associated chunks, embeddings, and its stored file bytes.
+- Returns `204 No Content` on success, or `404 Not Found` if the document does not exist.
+- Deleting a document whose stored file is already missing still succeeds; the desired end state ("no document, no stored file") is already satisfied.
 
 ### Document Chat
 
@@ -277,6 +375,14 @@ Version 1 exposes the following REST endpoints.
 
 #### GET /api/health
 - Returns application health information.
+- Returns `200 OK`.
+
+##### Response Body
+```json
+{
+  "status": "UP"
+}
+```
 
 ### Standard Error Response
 
@@ -293,10 +399,10 @@ Every endpoint returns a consistent error response containing:
 - **200 OK**
 - **201 Created**
 - **204 No Content**
-- **400 Bad Request**
+- **400 Bad Request** — malformed uploads, such as a missing file, blank filename, or empty file.
 - **404 Not Found**
 - **413 Payload Too Large**
-- **415 Unsupported Media Type**
+- **415 Unsupported Media Type** — the uploaded document format is not supported.
 - **500 Internal Server Error**
 
 ## 13. Error Handling Strategy

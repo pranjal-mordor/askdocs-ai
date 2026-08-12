@@ -20,6 +20,7 @@ build/
 .env.production
 .env.development
 .env.local
+*.tsbuildinfo
 
 # Java / Backend
 target/
@@ -28,3 +29,4 @@ target/
 *.war
 *.ear
 .mvn/
+backend/data/

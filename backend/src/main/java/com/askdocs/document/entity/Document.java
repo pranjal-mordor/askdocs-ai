@@ -26,6 +26,9 @@ public class Document {
     @Column(name = "original_filename")
     private String originalFilename;
 
+    @Column(name = "storage_key")
+    private String storageKey;
+
     @Column(name = "content_type")
     private String contentType;
 
@@ -67,6 +70,14 @@ public class Document {
 
     public void setOriginalFilename(String originalFilename) {
         this.originalFilename = originalFilename;
+    }
+
+    public String getStorageKey() {
+        return storageKey;
+    }
+
+    public void setStorageKey(String storageKey) {
+        this.storageKey = storageKey;
     }
 
     public String getContentType() {
