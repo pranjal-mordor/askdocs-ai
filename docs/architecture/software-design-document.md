@@ -126,15 +126,13 @@ The React user interface prioritizes simple state management and clear component
 
 - **State Ownership**: `App.tsx` owns the application state (uploaded document metadata, chat history, and current app status).
 - **Presentational Components**: Components are modular, receive data and callbacks via props, and focus on rendering their respective UI states.
-- **Key Components**:
-  - `Header`: Standard navigation and branding.
-  - `UploadPanel`: Handles file drag-and-drop, selection, and upload triggering.
-  - `DocumentPreview`: Displays structural metadata of the uploaded document.
-  - `ChatPanel`: Orchestrates the dialogue feed and state.
-  - `ChatMessage`: Renders individual messages (user questions and AI answers).
-  - `CitationCard`: Renders source citations including page number and chunk information.
-  - `ChatInput`: User prompt input field.
-- **State Management**: Zero complex state managers (No Redux, Context API, or Zustand) will be used in Version 1 to maintain simplicity.
+- **Key Components** (actual, as implemented under `components/`):
+  - `AppHeader` / `AppShell` (`layout/`): branding, backend status indicator, and the overall sidebar/workspace layout.
+  - `DocumentSidebar`, `DocumentList`, `DocumentListItem`, `UploadButton` (`documents/`): the document library and upload action.
+  - `ChatWorkspace`, `ChatMessage`, `QuestionComposer`, `CitationList`, `ChatEmptyState` (`chat/`): the per-document Q&A workspace. `ChatMessage` renders the assistant's answer as Markdown (via `react-markdown` + `remark-breaks`, no raw-HTML pass-through) while the user's own question is always rendered as plain text.
+  - `EmptyWorkspace` (`workspace/`): the "no document selected" state.
+  - There is no `DocumentPreview` component — document preview is out of scope for V1 (§4).
+- **State Management**: `App.tsx` owns shared state (documents, selected document); chat state is owned by the `useChat` hook, scoped to the currently selected document. Zero complex state managers (no Redux, Context API, or Zustand) are used, as planned.
 
 ### File Structure
 ```text
@@ -166,7 +164,7 @@ Document Upload
 
 Version 1 document ingestion is synchronous. The `POST /api/documents` request performs storage, type detection, text extraction, and metadata update within the same request/response cycle; the response is returned only after this processing completes, with `status` reflecting `READY` or `FAILED`. Version 1 does not introduce queues, background workers, polling, Kafka, or workflow engines for document processing.
 
-Raw extracted text is transient application data: it is held in memory during processing and passed forward to the chunking pipeline. It is not persisted on the `Document` entity. Document chunks will eventually persist chunk-level text.
+Raw extracted text is transient application data: it is held in memory during processing and passed forward to the chunking pipeline. It is not persisted on the `Document` entity. `DocumentChunk` does persist chunk-level text (`text`, mapped as a PostgreSQL `text` column, not a length-limited `varchar`).
 
 ### Document Chunking (V1 Design)
 
@@ -199,7 +197,7 @@ ChunkingService.chunk(UUID documentId, ExtractedDocument extractedDocument) -> L
 ```
 `ChunkingService` operates on `ExtractedDocument` rather than the original file type. `ExtractedDocument` already represents flat extracted text (TXT/Markdown/DOCX) or page-aware extracted text (PDF), so `ChunkingService` does not depend on `SupportedDocumentType` unless a concrete requirement emerges that `ExtractedDocument` cannot satisfy.
 
-**Integration status**: the chunking slice implements and tests `ChunkingService` independently. It is not yet wired into the `POST /api/documents` ingestion flow. Chunk persistence and ingestion-flow integration occur when the persistence portion of the chunk pipeline is implemented.
+**Integration status**: `ChunkingService` is fully wired into the `POST /api/documents` ingestion flow (`DocumentServiceImpl.uploadDocument`) — chunking, embedding generation, and pgvector persistence all happen synchronously within the upload request, as described above.
 
 **Required tests**:
 - Target-size splitting.
@@ -284,7 +282,7 @@ Fields:
 - chunk_index (Integer)
 - text
 - token_count (Integer)
-- embedding (nullable vector field, to be implemented in the later embeddings/pgvector slice)
+- embedding (vector(1536), not null - matches the `text-embedding-3-small` embedding dimension)
 - created_at
 
 Field Semantics:
@@ -292,7 +290,7 @@ Field Semantics:
 - `page_number`: for PDF, the 1-based page number of the chunk's source page; a chunk never spans multiple PDF pages. For TXT, Markdown, and DOCX, always `null` — page numbers are never manufactured for non-paginated formats.
 - `chunk_index`: 0-based, monotonically increasing, and global across the entire document; not reset per page or per section.
 - `token_count`: an estimated token count calculated deterministically in Java as `ceil(text.length / 4.0)`; an approximation, not an exact model tokenizer count.
-- `embedding`: nullable for V1. The chunking slice may create `DocumentChunk` rows without embeddings; embedding generation and pgvector persistence are later slices.
+- `embedding`: a 1536-dimension `vector` column (matching `text-embedding-3-small`), not null - chunks are only persisted once their embedding has been generated (`ChunkEmbeddingServiceImpl.embedAndPersist`).
 
 Relationship:
 
@@ -302,7 +300,7 @@ Indexes:
 
 - Primary Key on both tables
 - Index on document_id
-- Vector index on embedding using pgvector
+- No dedicated vector index (ivfflat/hnsw) exists on `embedding` in V1 - similarity search is a plain sequential scan ordered by distance. Acceptable at V1 data volumes; would be worth revisiting if chunk counts grow substantially.
 
 ## 12. REST API Overview
 
@@ -409,7 +407,23 @@ Every endpoint returns a consistent error response containing:
 *TODO: Document the unified error handling strategy across the frontend, backend, and AI pipeline.*
 
 ## 14. Deployment Architecture
-*TODO: Document the deployment environments, infrastructure as code, containerization, and hosting solutions.*
+
+V1 is deployed as three independent pieces, no containerization or infrastructure-as-code involved:
+
+```
+Browser → Vercel/Netlify (frontend, static build) → Railway (Spring Boot backend) → Railway PostgreSQL + pgvector → OpenAI API
+```
+
+The backend deploys directly from this monorepo's `backend/` subdirectory via Railway's Nixpacks
+Maven auto-detection (no Dockerfile, no Maven wrapper). The frontend deploys as a static Vite build
+from `frontend/`. This is deliberately the simplest topology that works for V1 - no queues, no
+containers, no CDN configuration beyond what the hosting platforms provide by default.
+
+This section stays intentionally high-level. The full operational detail - exact environment
+variables, the real problems hit deploying this project and how they were resolved, and the
+production verification steps - lives in
+[`docs/setup-and-deployment.md`](../setup-and-deployment.md), which is the source of truth for
+*running* the system rather than *designing* it.
 
 ## 15. Security Considerations
 *TODO: Define security protocols including authentication, authorization, data encryption (at rest and in transit), and secret management.*
